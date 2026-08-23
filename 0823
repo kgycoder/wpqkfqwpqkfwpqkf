@@ -1,1 +1,1508 @@
+-- KS-Rivals Script Hub v3.1 (Anti-Freeze Edition)
+-- 실행 순서: 게임 로드 → 캐릭터 로드 → 순차 초기화
 
+-- ============================================
+-- 0. 게임 및 캐릭터 완전 로드 대기 (최우선)
+-- ============================================
+if not game:IsLoaded() then game.Loaded:Wait() end
+
+local Players         = game:GetService("Players")
+local LocalPlayer     = Players.LocalPlayer
+
+-- 캐릭터가 없으면 생성될 때까지 대기
+if not LocalPlayer.Character then
+    LocalPlayer.CharacterAdded:Wait()
+end
+local Character = LocalPlayer.Character
+-- HumanoidRootPart까지 완전 로드 대기
+if not Character:FindFirstChild("HumanoidRootPart") then
+    Character.ChildAdded:Wait()
+    task.wait(0.5)
+end
+
+-- 추가 안정화 대기 (캐릭터 스트리밍 완료)
+task.wait(1)
+
+-- ============================================
+-- 1. 서비스
+-- ============================================
+local UserInputService  = game:GetService("UserInputService")
+local RunService        = game:GetService("RunService")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local TweenService      = game:GetService("TweenService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local HttpService       = game:GetService("HttpService")
+local Mouse             = LocalPlayer:GetMouse()
+local Camera            = workspace.CurrentCamera
+
+-- ============================================
+-- 2. 설정 변수
+-- ============================================
+local ESP_ENABLED          = false
+local SILENT_AIM_ENABLED   = false
+local HP_BAR_ENABLED       = false
+local AIM_LOCK_ENABLED     = false
+local AUTO_AIM_ENABLED     = false
+local NOTIFICATION_ENABLED = false
+local AUTO_MATCH_ENABLED   = false
+local FULL_AUTO_ENABLED    = false
+local SKIN_CHANGER_ENABLED = false
+local NO_COOL_TIME_ENABLED = false
+local RAGE_BOT_ENABLED     = false
+local THIRD_PERSON_ENABLED = false
+local NO_RECOIL_ENABLED    = false
+local AUTO_AIM_MODE        = "Silent"
+local AUTO_MATCH_MODE      = "1v1"
+local AIM_LOCK_KEY         = Enum.UserInputType.MouseButton2
+local RAGE_BOT_KEY         = Enum.KeyCode.Five
+
+-- 상태 변수
+local LOADING_COMPLETE      = false
+local HUB_ANIMATION_PLAYING = false
+local ToggleCheckInners     = {}
+
+-- Aim
+local isAimLockHeld  = false
+local lastClickTime  = 0
+local CLICK_INTERVAL = 0.01
+
+-- Third Person
+local tpDistance    = 12
+local tpHeightOff   = 2.5
+local tpSideOff     = 0
+local TP_MIN_DIST   = 3
+local TP_MAX_DIST   = 30
+local TP_ZOOM_SPD   = 1.5
+local tpWheelConn   = nil
+
+-- Full Auto
+local faTarget          = nil
+local faIsAbove         = false
+local faLastHP          = 100
+local faIsFirstTeleport = true
+local faLoopActive      = false
+local faLastClickTime   = 0
+local FA_CLICK_INT      = 0.02
+local faClickPaused     = false
+local faLastRetreat     = 0
+local FA_RETREAT_INT    = 2.5
+local faIsRetreating    = false
+local faRetreatLock     = false
+
+-- No Cool Time
+local weaponDataCache       = nil
+local lastCooldownRemoval   = 0
+local COOLDOWN_REMOVAL_INT  = 10
+
+-- Rage Bot
+local rbEnabled    = false
+local rbConn       = nil
+local rbHrp        = nil
+
+-- No Recoil (모듈 캐시 - 한 번만 로드)
+local nrGunModule           = nil
+local nrItemLibrary         = nil
+local nrOrigRecoil          = nil
+local nrOrigStartShooting   = nil
+local nrOrigLocalTracers    = nil
+local nrModuleLoaded        = false  -- 중복 로드 방지 플래그
+
+-- Silent Aim
+local metaTableHooked = false
+local oldNamecall     = nil
+
+-- ============================================
+-- 3. 단일 RenderStepped 디스패처
+--    (기능별 함수를 테이블에 등록/해제)
+--    주의: RenderStepped 내부는 최소 연산만
+-- ============================================
+local renderers    = {}  -- [id] = function
+local renderActive = {}  -- [id] = bool (활성화 여부)
+
+RunService.RenderStepped:Connect(function()
+    for id, fn in next, renderers do
+        if renderActive[id] then
+            fn()
+        end
+    end
+end)
+
+local function addRenderer(id, fn)
+    renderers[id]    = fn
+    renderActive[id] = true
+end
+
+local function removeRenderer(id)
+    renderActive[id] = false
+    renderers[id]    = nil
+end
+
+-- ============================================
+-- 4. 팀 체크
+-- ============================================
+local function getTeamID(player)
+    local t = player:GetAttribute("TeamID")
+    if t then return t end
+    if player.Character then
+        local v = player.Character:FindFirstChild("TeamID")
+        if v and (v:IsA("StringValue") or v:IsA("IntValue")) then return v.Value end
+    end
+    if player.Team then return player.Team.Name end
+    return nil
+end
+
+local function isEnemy(player)
+    if not player or player == LocalPlayer then return false end
+    local a = getTeamID(LocalPlayer)
+    local b = getTeamID(player)
+    if not a or not b then return false end
+    return a ~= b
+end
+
+-- ============================================
+-- 5. 설정 저장/로드
+-- ============================================
+local function formatKeyName(enumItem)
+    local n = enumItem.Name
+    if n == "MouseButton1" then return "MB1" end
+    if n == "MouseButton2" then return "MB2" end
+    return n
+end
+
+local function saveConfig()
+    pcall(function()
+        if not writefile then return end
+        local cfg = {
+            ESP_ENABLED=ESP_ENABLED, SILENT_AIM_ENABLED=SILENT_AIM_ENABLED,
+            HP_BAR_ENABLED=HP_BAR_ENABLED, AIM_LOCK_ENABLED=AIM_LOCK_ENABLED,
+            AUTO_AIM_ENABLED=AUTO_AIM_ENABLED, NOTIFICATION_ENABLED=NOTIFICATION_ENABLED,
+            AUTO_MATCH_ENABLED=AUTO_MATCH_ENABLED, FULL_AUTO_ENABLED=FULL_AUTO_ENABLED,
+            SKIN_CHANGER_ENABLED=SKIN_CHANGER_ENABLED, NO_COOL_TIME_ENABLED=NO_COOL_TIME_ENABLED,
+            RAGE_BOT_ENABLED=RAGE_BOT_ENABLED, THIRD_PERSON_ENABLED=THIRD_PERSON_ENABLED,
+            NO_RECOIL_ENABLED=NO_RECOIL_ENABLED, AUTO_AIM_MODE=AUTO_AIM_MODE,
+            AUTO_MATCH_MODE=AUTO_MATCH_MODE,
+            AIM_LOCK_KEY=tostring(AIM_LOCK_KEY),
+            RAGE_BOT_KEY=tostring(RAGE_BOT_KEY),
+        }
+        writefile("KSRivals_Config.json", HttpService:JSONEncode(cfg))
+    end)
+end
+
+-- 설정 로드 (동기, 초기화 전)
+local function loadConfig()
+    local ok, res = pcall(function()
+        if isfile and isfile("KSRivals_Config.json") then
+            return HttpService:JSONDecode(readfile("KSRivals_Config.json"))
+        end
+        return nil
+    end)
+    return ok and res or nil
+end
+
+local savedConfig = loadConfig()
+if savedConfig then
+    ESP_ENABLED          = savedConfig.ESP_ENABLED or false
+    SILENT_AIM_ENABLED   = savedConfig.SILENT_AIM_ENABLED or false
+    HP_BAR_ENABLED       = savedConfig.HP_BAR_ENABLED or false
+    AIM_LOCK_ENABLED     = savedConfig.AIM_LOCK_ENABLED or false
+    AUTO_AIM_ENABLED     = savedConfig.AUTO_AIM_ENABLED or false
+    NOTIFICATION_ENABLED = savedConfig.NOTIFICATION_ENABLED or false
+    AUTO_MATCH_ENABLED   = savedConfig.AUTO_MATCH_ENABLED or false
+    FULL_AUTO_ENABLED    = savedConfig.FULL_AUTO_ENABLED or false
+    SKIN_CHANGER_ENABLED = savedConfig.SKIN_CHANGER_ENABLED or false
+    NO_COOL_TIME_ENABLED = savedConfig.NO_COOL_TIME_ENABLED or false
+    RAGE_BOT_ENABLED     = savedConfig.RAGE_BOT_ENABLED or false
+    THIRD_PERSON_ENABLED = savedConfig.THIRD_PERSON_ENABLED or false
+    NO_RECOIL_ENABLED    = savedConfig.NO_RECOIL_ENABLED or false
+    AUTO_AIM_MODE        = savedConfig.AUTO_AIM_MODE or "Silent"
+    AUTO_MATCH_MODE      = savedConfig.AUTO_MATCH_MODE or "1v1"
+    pcall(function()
+        if savedConfig.AIM_LOCK_KEY then
+            local parts = savedConfig.AIM_LOCK_KEY:split(".")
+            if savedConfig.AIM_LOCK_KEY:find("MouseButton") then
+                AIM_LOCK_KEY = Enum.UserInputType[parts[3]]
+            else
+                AIM_LOCK_KEY = Enum.KeyCode[parts[3]]
+            end
+        end
+        if savedConfig.RAGE_BOT_KEY then
+            RAGE_BOT_KEY = Enum.KeyCode[savedConfig.RAGE_BOT_KEY:split(".")[3]]
+        end
+    end)
+end
+
+-- ============================================
+-- 6. 오토 리로드
+-- ============================================
+local SCRIPT_URL = "https://raw.githubusercontent.com/kgycoder/wpqkfqwpqkfwpqkf/refs/heads/main/0823"
+local function setupAutoReload()
+    local qot = syn and syn.queue_on_teleport or queue_on_teleport or queueonteleport
+    if qot then
+        pcall(qot, 'repeat task.wait() until game:IsLoaded() task.wait(2) pcall(function() loadstring(game:HttpGet("'..SCRIPT_URL..'",true))() end)')
+    end
+end
+setupAutoReload()
+LocalPlayer.OnTeleport:Connect(function(state)
+    if state == Enum.TeleportState.Started then
+        saveConfig()
+        setupAutoReload()
+    end
+end)
+
+-- ============================================
+-- 7. UI 빌드 (인스턴스 생성 - 순수 UI만)
+-- ============================================
+
+-- 기존 GUI 정리
+pcall(function()
+    for _, g in ipairs(game:GetService("CoreGui"):GetChildren()) do
+        if g.Name == "KSRivals_Hub" then g:Destroy() end
+    end
+    for _, g in ipairs(LocalPlayer.PlayerGui:GetChildren()) do
+        if g.Name == "NotificationSystem" then g:Destroy() end
+    end
+end)
+
+-- Notification GUI
+local NotifGui = Instance.new("ScreenGui")
+NotifGui.Name = "NotificationSystem"
+NotifGui.ResetOnSpawn = false
+NotifGui.Parent = LocalPlayer.PlayerGui
+
+local NotifContainer = Instance.new("Frame")
+NotifContainer.Size = UDim2.new(0,200,0,400)
+NotifContainer.Position = UDim2.new(0,10,0,10)
+NotifContainer.BackgroundTransparency = 1
+NotifContainer.Parent = NotifGui
+local NL = Instance.new("UIListLayout")
+NL.SortOrder = Enum.SortOrder.LayoutOrder
+NL.Padding = UDim.new(0,4)
+NL.Parent = NotifContainer
+
+local function createNotification(text)
+    if not NOTIFICATION_ENABLED then return end
+    local f = Instance.new("Frame")
+    f.Size = UDim2.new(0,0,0,22)
+    f.BackgroundColor3 = Color3.fromRGB(0,0,0)
+    f.BackgroundTransparency = 0.2
+    f.BorderSizePixel = 0
+    f.ClipsDescendants = true
+    f.Parent = NotifContainer
+    Instance.new("UICorner",f).CornerRadius = UDim.new(0,4)
+    local lbl = Instance.new("TextLabel",f)
+    lbl.Size = UDim2.new(1,-10,1,0)
+    lbl.Position = UDim2.new(0,5,0,0)
+    lbl.BackgroundTransparency = 1
+    lbl.Text = text
+    lbl.TextColor3 = Color3.fromRGB(255,255,255)
+    lbl.TextSize = 12
+    lbl.Font = Enum.Font.GothamBold
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    TweenService:Create(f, TweenInfo.new(0.25), {Size=UDim2.new(1,0,0,22)}):Play()
+    task.delay(2.5, function()
+        if not f or not f.Parent then return end
+        local t = TweenService:Create(f, TweenInfo.new(0.25), {Size=UDim2.new(0,0,0,22)})
+        t:Play()
+        t.Completed:Connect(function() pcall(f.Destroy, f) end)
+    end)
+end
+
+-- 메인 GUI
+local KSGui = Instance.new("ScreenGui")
+KSGui.Name = "KSRivals_Hub"
+KSGui.ResetOnSpawn = false
+pcall(function() KSGui.Parent = game:GetService("CoreGui") end)
+if not KSGui.Parent then KSGui.Parent = LocalPlayer.PlayerGui end
+
+-- MainFrame
+local MainFrame = Instance.new("Frame")
+MainFrame.Name = "MainFrame"
+MainFrame.Parent = KSGui
+MainFrame.BackgroundColor3 = Color3.fromRGB(8,8,8)
+MainFrame.Position = UDim2.new(0.5,-240,0.5,-160)
+MainFrame.Size = UDim2.new(0,480,0,320)
+MainFrame.BorderSizePixel = 0
+MainFrame.Visible = false
+MainFrame.ClipsDescendants = true
+local MainStroke = Instance.new("UIStroke",MainFrame)
+MainStroke.Color = Color3.fromRGB(255,255,255)
+MainStroke.Thickness = 1
+
+-- Keybind Info
+local KbFrame = Instance.new("Frame",KSGui)
+KbFrame.BackgroundColor3 = Color3.fromRGB(8,8,8)
+KbFrame.BackgroundTransparency = 0.3
+KbFrame.Position = UDim2.new(1,-180,0.5,-50)
+KbFrame.Size = UDim2.new(0,170,0,100)
+KbFrame.BorderSizePixel = 0
+KbFrame.Visible = false
+KbFrame.ClipsDescendants = true
+local KbStroke = Instance.new("UIStroke",KbFrame)
+KbStroke.Color = Color3.fromRGB(255,255,255)
+KbStroke.Thickness = 1
+KbStroke.Transparency = 0.3
+Instance.new("UICorner",KbFrame).CornerRadius = UDim.new(0,4)
+local KbTitle = Instance.new("TextLabel",KbFrame)
+KbTitle.BackgroundTransparency=1; KbTitle.Position=UDim2.new(0,10,0,8)
+KbTitle.Size=UDim2.new(1,-20,0,16); KbTitle.Font=Enum.Font.GothamBold
+KbTitle.Text="KEYBINDS"; KbTitle.TextColor3=Color3.fromRGB(255,255,255)
+KbTitle.TextSize=12; KbTitle.TextXAlignment=Enum.TextXAlignment.Left
+local KbInfo = Instance.new("TextLabel",KbFrame)
+KbInfo.BackgroundTransparency=1; KbInfo.Position=UDim2.new(0,10,0,28)
+KbInfo.Size=UDim2.new(1,-20,1,-36); KbInfo.Font=Enum.Font.Code
+KbInfo.Text=""; KbInfo.TextColor3=Color3.fromRGB(200,200,200)
+KbInfo.TextSize=11; KbInfo.TextXAlignment=Enum.TextXAlignment.Left
+KbInfo.TextYAlignment=Enum.TextYAlignment.Top; KbInfo.TextWrapped=true
+
+local function UpdateKeybindInfo()
+    local lines = {"Hub Toggle: [K]"}
+    if AIM_LOCK_ENABLED  then lines[#lines+1] = "Aim Lock: ["..formatKeyName(AIM_LOCK_KEY).."]"  end
+    if RAGE_BOT_ENABLED  then lines[#lines+1] = "Rage Bot: ["..formatKeyName(RAGE_BOT_KEY).."]"  end
+    KbInfo.Text = table.concat(lines,"\n")
+    local h = (#lines * 15) + 30
+    KbFrame.Size = UDim2.new(0,170,0,h)
+    KbFrame.Position = UDim2.new(1,-180,0.5,-h/2)
+end
+
+local kbAnimBusy = false
+local function ShowKeybindInfo()
+    if kbAnimBusy or MainFrame.Visible then return end
+    kbAnimBusy = true
+    UpdateKeybindInfo()
+    local h = KbFrame.Size.Y.Offset
+    KbFrame.Size = UDim2.new(0,0,0,h); KbFrame.Position = UDim2.new(1,0,0.5,-h/2)
+    KbFrame.BackgroundTransparency=1; KbStroke.Transparency=1
+    KbTitle.TextTransparency=1; KbInfo.TextTransparency=1
+    KbFrame.Visible = true
+    local tw = TweenService:Create(KbFrame, TweenInfo.new(0.3,Enum.EasingStyle.Quart,Enum.EasingDirection.Out),{
+        Size=UDim2.new(0,170,0,h), Position=UDim2.new(1,-180,0.5,-h/2), BackgroundTransparency=0.3
+    })
+    TweenService:Create(KbStroke, TweenInfo.new(0.3), {Transparency=0.3}):Play()
+    tw:Play()
+    tw.Completed:Connect(function()
+        TweenService:Create(KbTitle, TweenInfo.new(0.2), {TextTransparency=0}):Play()
+        TweenService:Create(KbInfo,  TweenInfo.new(0.2), {TextTransparency=0.2}):Play()
+        task.wait(0.2); kbAnimBusy = false
+    end)
+end
+
+local function HideKeybindInfo()
+    if kbAnimBusy then return end
+    kbAnimBusy = true
+    TweenService:Create(KbTitle, TweenInfo.new(0.15), {TextTransparency=1}):Play()
+    TweenService:Create(KbInfo,  TweenInfo.new(0.15), {TextTransparency=1}):Play()
+    task.wait(0.15)
+    local h = KbFrame.Size.Y.Offset
+    local tw = TweenService:Create(KbFrame, TweenInfo.new(0.25,Enum.EasingStyle.Quart,Enum.EasingDirection.In),{
+        Size=UDim2.new(0,0,0,h), Position=UDim2.new(1,0,0.5,-h/2), BackgroundTransparency=1
+    })
+    TweenService:Create(KbStroke, TweenInfo.new(0.25), {Transparency=1}):Play()
+    tw:Play()
+    tw.Completed:Connect(function()
+        KbFrame.Visible=false; KbFrame.BackgroundTransparency=0.3
+        KbStroke.Transparency=0.3; kbAnimBusy=false
+    end)
+end
+
+-- Loading Overlay
+local LoadingOverlay = Instance.new("Frame",MainFrame)
+LoadingOverlay.BackgroundColor3 = Color3.fromRGB(8,8,8)
+LoadingOverlay.Size = UDim2.new(1,0,1,0)
+LoadingOverlay.ZIndex = 100
+LoadingOverlay.BorderSizePixel = 0
+LoadingOverlay.Visible = true
+
+local function mkLabel(par, pos, sz, txt, tsz, font, col, zi)
+    local l = Instance.new("TextLabel", par)
+    l.BackgroundTransparency=1; l.Position=pos; l.Size=sz
+    l.AnchorPoint=Vector2.new(0.5,0.5); l.Font=font or Enum.Font.GothamBold
+    l.Text=txt; l.TextColor3=col or Color3.fromRGB(255,255,255)
+    l.TextSize=tsz or 13; l.ZIndex=zi or 101; l.TextTransparency=1
+    return l
+end
+
+local LdTitle    = mkLabel(LoadingOverlay, UDim2.new(0.5,0,0.28,0), UDim2.new(0.8,0,0,35), "KS-RIVALS HUB", 24, Enum.Font.GothamBlack)
+local LdSub      = mkLabel(LoadingOverlay, UDim2.new(0.5,0,0.38,0), UDim2.new(0.8,0,0,20), "MADE BY TEAM KS", 11, Enum.Font.GothamBold, Color3.fromRGB(100,100,100))
+local LdStatus   = mkLabel(LoadingOverlay, UDim2.new(0.5,0,0.62,0), UDim2.new(0.8,0,0,22), "Initializing...", 13, Enum.Font.GothamBold, Color3.fromRGB(180,180,180))
+local LdPercent  = mkLabel(LoadingOverlay, UDim2.new(0.5,0,0.72,0), UDim2.new(0.8,0,0,18), "0%", 16, Enum.Font.GothamBlack)
+
+local PBarBg = Instance.new("Frame",LoadingOverlay)
+PBarBg.BackgroundColor3=Color3.fromRGB(25,25,25); PBarBg.BackgroundTransparency=1
+PBarBg.Position=UDim2.new(0.5,0,0.52,0); PBarBg.Size=UDim2.new(0.6,0,0,8)
+PBarBg.AnchorPoint=Vector2.new(0.5,0.5); PBarBg.BorderSizePixel=0; PBarBg.ZIndex=101
+Instance.new("UICorner",PBarBg).CornerRadius=UDim.new(0,4)
+local PBarStroke = Instance.new("UIStroke",PBarBg)
+PBarStroke.Color=Color3.fromRGB(60,60,60); PBarStroke.Thickness=1; PBarStroke.Transparency=1
+local PBarFill = Instance.new("Frame",PBarBg)
+PBarFill.BackgroundColor3=Color3.fromRGB(255,255,255); PBarFill.Size=UDim2.new(0,0,1,0)
+PBarFill.BorderSizePixel=0; PBarFill.ZIndex=102
+Instance.new("UICorner",PBarFill).CornerRadius=UDim.new(0,4)
+
+-- Content
+local ContentContainer = Instance.new("Frame",MainFrame)
+ContentContainer.BackgroundTransparency=1; ContentContainer.Size=UDim2.new(1,0,1,0)
+ContentContainer.Visible=false; ContentContainer.ZIndex=1
+
+local TopBar = Instance.new("Frame",ContentContainer)
+TopBar.Size=UDim2.new(1,0,0,25); TopBar.BackgroundTransparency=1
+local TitleLbl = Instance.new("TextLabel",TopBar)
+TitleLbl.Text="KS-Rivals HUB2 - Integrated"; TitleLbl.Font=Enum.Font.Code
+TitleLbl.TextColor3=Color3.fromRGB(255,255,255); TitleLbl.TextSize=13
+TitleLbl.Size=UDim2.new(1,-60,1,0); TitleLbl.Position=UDim2.new(0,10,0,0)
+TitleLbl.TextXAlignment=Enum.TextXAlignment.Left; TitleLbl.BackgroundTransparency=1
+local CloseBtn = Instance.new("TextButton",TopBar)
+CloseBtn.Size=UDim2.new(0,25,0,25); CloseBtn.Position=UDim2.new(1,-25,0,0)
+CloseBtn.BackgroundTransparency=1; CloseBtn.Text="X"
+CloseBtn.TextColor3=Color3.fromRGB(255,255,255); CloseBtn.Font=Enum.Font.Code; CloseBtn.TextSize=15
+
+local TabBar = Instance.new("Frame",ContentContainer)
+TabBar.Size=UDim2.new(1,0,0,30); TabBar.Position=UDim2.new(0,0,0,25); TabBar.BackgroundTransparency=1
+
+local function mkTabBtn(name, pos)
+    local b = Instance.new("TextButton",TabBar)
+    b.Text="  "..name.."  "; b.Font=Enum.Font.Code
+    b.TextColor3=Color3.fromRGB(150,150,150); b.TextSize=14
+    b.BackgroundTransparency=1; b.Size=UDim2.new(0,80,1,0); b.Position=pos
+    return b
+end
+local AimTab    = mkTabBtn("main",    UDim2.new(0,0,0,0))
+local VisualTab = mkTabBtn("visuals", UDim2.new(0,85,0,0))
+
+local Content = Instance.new("Frame",ContentContainer)
+Content.Size=UDim2.new(1,-20,1,-65); Content.Position=UDim2.new(0,10,0,55)
+Content.BackgroundTransparency=1
+
+local AimPage = Instance.new("Frame",Content)
+AimPage.Size=UDim2.new(1,0,1,0); AimPage.BackgroundTransparency=1; AimPage.Visible=true
+local VisualPage = Instance.new("Frame",Content)
+VisualPage.Size=UDim2.new(1,0,1,0); VisualPage.BackgroundTransparency=1; VisualPage.Visible=false
+Instance.new("UIListLayout",AimPage).Padding   = UDim.new(0,4)
+Instance.new("UIListLayout",VisualPage).Padding = UDim.new(0,4)
+
+-- ============================================
+-- 8. HUB 애니메이션 (자식 Tween 금지 - 프레임 자체만)
+-- ============================================
+local function AnimateHubOpen()
+    if HUB_ANIMATION_PLAYING then return end
+    HUB_ANIMATION_PLAYING = true
+    HideKeybindInfo()
+    MainFrame.Size=UDim2.new(0,480,0,0); MainFrame.Position=UDim2.new(0.5,-240,0.5,0)
+    MainFrame.BackgroundTransparency=1; MainStroke.Transparency=1
+    ContentContainer.Visible=false; MainFrame.Visible=true
+    local tw = TweenService:Create(MainFrame, TweenInfo.new(0.22,Enum.EasingStyle.Quart,Enum.EasingDirection.Out),{
+        Size=UDim2.new(0,480,0,320), Position=UDim2.new(0.5,-240,0.5,-160), BackgroundTransparency=0
+    })
+    TweenService:Create(MainStroke, TweenInfo.new(0.22), {Transparency=0}):Play()
+    tw:Play()
+    tw.Completed:Connect(function()
+        ContentContainer.Visible=true; HUB_ANIMATION_PLAYING=false
+    end)
+end
+
+local function AnimateHubClose(callback)
+    if HUB_ANIMATION_PLAYING then return end
+    HUB_ANIMATION_PLAYING = true
+    ContentContainer.Visible = false
+    local tw = TweenService:Create(MainFrame, TweenInfo.new(0.18,Enum.EasingStyle.Quart,Enum.EasingDirection.In),{
+        Size=UDim2.new(0,480,0,0), Position=UDim2.new(0.5,-240,0.5,0), BackgroundTransparency=1
+    })
+    TweenService:Create(MainStroke, TweenInfo.new(0.18), {Transparency=1}):Play()
+    tw:Play()
+    tw.Completed:Connect(function()
+        MainFrame.Visible=false
+        MainFrame.Size=UDim2.new(0,480,0,320); MainFrame.Position=UDim2.new(0.5,-240,0.5,-160)
+        MainFrame.BackgroundTransparency=0; MainStroke.Transparency=0
+        HUB_ANIMATION_PLAYING=false
+        ShowKeybindInfo()
+        if callback then callback() end
+    end)
+end
+
+-- ============================================
+-- 9. 로딩 UI 함수
+-- ============================================
+local function SetProgress(pct, txt)
+    LdPercent.Text = math.floor(pct).."%"
+    if txt then LdStatus.Text = txt end
+    TweenService:Create(PBarFill, TweenInfo.new(0.25), {Size=UDim2.new(pct/100,0,1,0)}):Play()
+end
+
+local function ShowLoadingFrame()
+    MainFrame.Size=UDim2.new(0,480,0,320); MainFrame.Position=UDim2.new(0.5,-240,0.5,-160)
+    MainFrame.BackgroundTransparency=0; MainStroke.Transparency=0
+    LoadingOverlay.Visible=true; ContentContainer.Visible=false
+    MainFrame.Visible=true
+    -- 로딩 요소 페이드인 (일괄처리 - Tween 최소화)
+    for _, el in ipairs({LdTitle, LdSub, LdStatus, LdPercent}) do
+        TweenService:Create(el, TweenInfo.new(0.3), {TextTransparency=0}):Play()
+    end
+    TweenService:Create(PBarBg,    TweenInfo.new(0.3), {BackgroundTransparency=0}):Play()
+    TweenService:Create(PBarStroke,TweenInfo.new(0.3), {Transparency=0}):Play()
+end
+
+local function HideLoadingFrame(callback)
+    LdStatus.Text = "Loading Complete!"
+    LdStatus.TextColor3 = Color3.fromRGB(100,255,100)
+    task.wait(0.4)
+    TweenService:Create(LoadingOverlay, TweenInfo.new(0.3), {BackgroundTransparency=1}):Play()
+    task.wait(0.35)
+    LoadingOverlay.Visible=false; LoadingOverlay.BackgroundTransparency=0
+    ContentContainer.Visible=true
+    LOADING_COMPLETE=true
+    if callback then callback() end
+end
+
+-- ============================================
+-- 10. 기능 구현
+-- ============================================
+
+-- ---------- Silent Aim ----------
+-- 메타테이블 후킹: 순차 실행 (task.spawn 없이 직접 호출, 단 pcall로 안전하게)
+-- 단, 이 함수는 InitSequence 안에서 명시적으로 한 번만 호출됨
+local function hookSilentAim()
+    if metaTableHooked then return end
+    local ok, mt = pcall(getrawmetatable, game)
+    if not ok then mt = getmetatable(game) end
+    if not mt then return end
+    oldNamecall = mt.__namecall
+    pcall(setreadonly, mt, false)
+    pcall(function() if make_writeable then make_writeable(mt) end end)
+
+    local function hookFn(self, ...)
+        local method = getnamecallmethod()
+        if method == "Raycast" and self == workspace and SILENT_AIM_ENABLED then
+            local args = {...}
+            local origin, direction, rp = args[1], args[2], args[3]
+            if rp and rp.FilterType == Enum.RaycastFilterType.Include
+               and direction.Magnitude >= 10
+               and (origin - Camera.CFrame.Position).Magnitude <= 5 then
+                -- 가장 가까운 적 Head 탐색 (캐시 불필요 - 짧은 루프)
+                local bestHead, bestDist = nil, math.huge
+                local sc = Vector2.new(Camera.ViewportSize.X/2, Camera.ViewportSize.Y/2)
+                for _, p in ipairs(Players:GetPlayers()) do
+                    if p ~= LocalPlayer and isEnemy(p) and p.Character then
+                        local head = p.Character:FindFirstChild("Head")
+                        local hum  = p.Character:FindFirstChild("Humanoid")
+                        if head and hum and hum.Health > 0 then
+                            local sp, on = Camera:WorldToScreenPoint(head.Position)
+                            if on then
+                                local d = (Vector2.new(sp.X,sp.Y)-sc).Magnitude
+                                if d < bestDist then bestDist=d; bestHead=head end
+                            end
+                        end
+                    end
+                end
+                if bestHead then
+                    local dir = (bestHead.Position - origin).Unit
+                    return {
+                        Instance = bestHead,
+                        Position = bestHead.Position,
+                        Distance = (bestHead.Position - origin).Magnitude,
+                        Material = bestHead.Material,
+                        Normal   = -dir,
+                    }
+                end
+                return nil
+            end
+        end
+        return oldNamecall(self, ...)
+    end
+
+    mt.__namecall = newcclosure and newcclosure(hookFn) or hookFn
+    pcall(setreadonly, mt, true)
+    pcall(function() if make_readonly then make_readonly(mt) end end)
+    metaTableHooked = true
+end
+
+-- ---------- No Recoil ----------
+-- 모듈 로드는 한 번만, 충돌 방지를 위해 플래그 사용
+local function loadNoRecoilModules()
+    if nrModuleLoaded then return true end  -- 이미 로드됨
+    local ok = pcall(function()
+        local ps = LocalPlayer:FindFirstChild("PlayerScripts")
+        if not ps then return end
+        for _, m in ipairs(ps:GetDescendants()) do
+            if m:IsA("ModuleScript") and m.Name == "Gun" then
+                nrGunModule = require(m)
+                nrOrigRecoil         = nrGunModule._Recoil
+                nrOrigStartShooting  = nrGunModule.StartShooting
+                nrOrigLocalTracers   = nrGunModule._LocalTracers
+                break
+            end
+        end
+        local mf = ReplicatedStorage:FindFirstChild("Modules")
+        if mf then
+            local il = mf:FindFirstChild("ItemLibrary")
+            if il then nrItemLibrary = require(il) end
+        end
+    end)
+    nrModuleLoaded = true  -- 성공 여부 관계없이 중복 시도 방지
+    return ok
+end
+
+local function enableNoRecoil()
+    if not nrGunModule then
+        createNotification("NoRecoil: module not found")
+        return
+    end
+    pcall(function()
+        nrGunModule._Recoil = function() end
+        nrGunModule.StartShooting = function(self, a, b)
+            local ok2, ev, cd, aim, e1, e2 = nrOrigStartShooting(self, a, b)
+            return ok2, ev, cd, true, e1, e2
+        end
+        nrGunModule._LocalTracers = function(self, _, b)
+            return nrOrigLocalTracers(self, true, b)
+        end
+        if nrItemLibrary and nrItemLibrary.Items then
+            for _, d in pairs(nrItemLibrary.Items) do
+                if d.Type == "Gun" then
+                    d.ShootRecoil = 0; d.AimSpreadMultiplier = 0
+                end
+            end
+        end
+    end)
+    createNotification("No Recoil Enabled")
+end
+
+local function disableNoRecoil()
+    if not nrGunModule or not nrOrigRecoil then
+        createNotification("No Recoil Disabled"); return
+    end
+    pcall(function()
+        nrGunModule._Recoil        = nrOrigRecoil
+        nrGunModule.StartShooting  = nrOrigStartShooting
+        nrGunModule._LocalTracers  = nrOrigLocalTracers
+    end)
+    createNotification("No Recoil Disabled")
+end
+
+-- ---------- No Cool Time ----------
+-- 모듈 캐시를 한 번만 로드 (weaponDataCache 전역 재사용)
+local function removeCooldowns()
+    local now = tick()
+    if now - lastCooldownRemoval < COOLDOWN_REMOVAL_INT then return end
+    pcall(function()
+        if not weaponDataCache then
+            local mf = ReplicatedStorage:FindFirstChild("Modules")
+            if not mf then return end
+            for _, n in ipairs({"ItemLibrary","WeaponStats","Items","WeaponData","Weapons"}) do
+                local f = mf:FindFirstChild(n)
+                if f then weaponDataCache = require(f); break end
+            end
+        end
+        if not (weaponDataCache and weaponDataCache.Items) then return end
+        local fields = {
+            "ShootCooldown","ShootBurstCooldown","AttackCooldown","HeavyAttackCooldown",
+            "Cooldown","DeflectCooldown","DashCooldown","BuildCooldown","SpinCooldown",
+            "AirblastCooldown","QuickShotCooldown","TransitionCooldown"
+        }
+        for _, stats in pairs(weaponDataCache.Items) do
+            for _, f in ipairs(fields) do
+                if stats[f] then stats[f] = 0 end
+            end
+            if stats.ReloadTime then stats.ReloadTime = 0.01 end
+        end
+        lastCooldownRemoval = now
+    end)
+end
+
+LocalPlayer.CharacterAdded:Connect(function(char)
+    char.ChildAdded:Connect(function(child)
+        if child:IsA("Tool") and NO_COOL_TIME_ENABLED then
+            task.wait(0.05); removeCooldowns()
+        end
+    end)
+end)
+
+-- ---------- Third Person ----------
+local function tpUpdate()
+    local char = LocalPlayer.Character
+    if not (char and char:FindFirstChild("HumanoidRootPart")) then return end
+    local root = char.HumanoidRootPart
+    local rot  = Camera.CFrame.Rotation
+    Camera.CFrame = rot + (root.Position + Vector3.new(0,tpHeightOff,0) + rot * Vector3.new(tpSideOff,0,tpDistance))
+    for _, p in next, char:GetChildren() do
+        if p:IsA("BasePart") then p.LocalTransparencyModifier = 0 end
+    end
+end
+
+local function enableThirdPerson()
+    if tpWheelConn then tpWheelConn:Disconnect() end
+    addRenderer("ThirdPerson", tpUpdate)
+    tpWheelConn = UserInputService.InputChanged:Connect(function(i)
+        if THIRD_PERSON_ENABLED and i.UserInputType == Enum.UserInputType.MouseWheel then
+            tpDistance = math.clamp(tpDistance - i.Position.Z * TP_ZOOM_SPD, TP_MIN_DIST, TP_MAX_DIST)
+        end
+    end)
+    createNotification("Third Person Enabled")
+end
+
+local function disableThirdPerson()
+    removeRenderer("ThirdPerson")
+    if tpWheelConn then tpWheelConn:Disconnect(); tpWheelConn=nil end
+    Camera.CameraType = Enum.CameraType.Custom
+    tpDistance = 12
+    createNotification("Third Person Disabled")
+end
+
+-- ---------- Rage Bot ----------
+local function rbGetChar()
+    local c = LocalPlayer.Character
+    if c then
+        rbHrp = c:FindFirstChild("HumanoidRootPart")
+    end
+end
+
+local function rbLoop()
+    if not (rbEnabled and rbHrp) then return end
+    local nearest, minD = nil, math.huge
+    for _, p in next, Players:GetPlayers() do
+        if p ~= LocalPlayer and p.Character and isEnemy(p) then
+            local hr = p.Character:FindFirstChild("HumanoidRootPart")
+            local hm = p.Character:FindFirstChild("Humanoid")
+            if hr and hm and hm.Health > 0 then
+                local d = (rbHrp.Position - hr.Position).Magnitude
+                if d < minD then minD=d; nearest=p end
+            end
+        end
+    end
+    if nearest and nearest.Character then
+        local thr = nearest.Character:FindFirstChild("HumanoidRootPart")
+        if thr then
+            rbHrp.CFrame = CFrame.new(thr.Position + Vector3.new(math.random(-8,8),math.random(6,12),math.random(-8,8)))
+            local t = tick()*25
+            rbHrp.CFrame = rbHrp.CFrame * CFrame.Angles(math.rad(math.sin(t*3.7)*360),math.rad(math.cos(t*4.3)*360),math.rad(math.sin(t*5.1)*360))
+            rbHrp.Velocity = Vector3.new(math.random(-50,50),math.random(-50,50),math.random(-50,50))
+        end
+    end
+end
+
+LocalPlayer.CharacterAdded:Connect(function()
+    if rbEnabled then
+        rbEnabled=false
+        if rbConn then rbConn:Disconnect(); rbConn=nil end
+    end
+    rbGetChar()
+end)
+
+-- ---------- Full Auto ----------
+local function faFindTarget()
+    local char = LocalPlayer.Character
+    if not (char and char:FindFirstChild("HumanoidRootPart")) then return nil end
+    local myPos = char.HumanoidRootPart.Position
+    local best, bestD = nil, math.huge
+    for _, p in next, Players:GetPlayers() do
+        if p ~= LocalPlayer and p.Character and isEnemy(p) then
+            local r = p.Character:FindFirstChild("HumanoidRootPart")
+            if r then
+                local d = (myPos-r.Position).Magnitude
+                if d < bestD then bestD=d; best=p end
+            end
+        end
+    end
+    return best
+end
+
+local function faInRange()
+    if not (FULL_AUTO_ENABLED and faTarget and faTarget.Character) then return false end
+    local char = LocalPlayer.Character
+    local my = char and char:FindFirstChild("HumanoidRootPart")
+    local th = faTarget.Character:FindFirstChild("HumanoidRootPart")
+    if not my or not th then return false end
+    local d = my.Position - th.Position
+    return d.Magnitude <= 30 and math.abs(d.Y) <= 25
+end
+
+local function faPressR()
+    VirtualInputManager:SendKeyEvent(true,  Enum.KeyCode.R, false, game)
+    task.wait(0.05)
+    VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.R, false, game)
+end
+
+local function faStartGravityLock()
+    addRenderer("FA_Gravity", function()
+        if not FULL_AUTO_ENABLED then removeRenderer("FA_Gravity"); return end
+        local char = LocalPlayer.Character
+        if not char then return end
+        local root = char:FindFirstChild("HumanoidRootPart")
+        if not root then return end
+        local bv = root:FindFirstChild("FA_NoGrav")
+        if not bv then
+            bv = Instance.new("BodyVelocity")
+            bv.Name="FA_NoGrav"; bv.MaxForce=Vector3.new(0,math.huge,0)
+            bv.Velocity=Vector3.new(0,0,0); bv.Parent=root
+        end
+    end)
+end
+
+local function faStopGravityLock()
+    removeRenderer("FA_Gravity")
+    local char = LocalPlayer.Character
+    if char then
+        local root = char:FindFirstChild("HumanoidRootPart")
+        if root then
+            local bv = root:FindFirstChild("FA_NoGrav")
+            if bv then bv:Destroy() end
+        end
+    end
+end
+
+local function faStartSpin()
+    addRenderer("FA_Spin", function()
+        if not FULL_AUTO_ENABLED then removeRenderer("FA_Spin"); return end
+        if faIsRetreating then return end
+        local char = LocalPlayer.Character
+        if char and char:FindFirstChild("HumanoidRootPart") then
+            char.HumanoidRootPart.CFrame = char.HumanoidRootPart.CFrame
+                * CFrame.Angles(math.rad(math.random(-30,30)), math.rad(math.random(0,360)), math.rad(math.random(-30,30)))
+        end
+    end)
+end
+
+local function faStartCamLock()
+    addRenderer("FA_Cam", function()
+        if not FULL_AUTO_ENABLED then Camera.CameraType=Enum.CameraType.Custom; removeRenderer("FA_Cam"); return end
+        if faIsRetreating then return end
+        local char = LocalPlayer.Character
+        local my   = char and char:FindFirstChild("HumanoidRootPart")
+        if faTarget and faTarget.Character and my then
+            local head = faTarget.Character:FindFirstChild("Head")
+            if head then
+                Camera.CameraType = Enum.CameraType.Scriptable
+                Camera.CFrame = CFrame.new(my.Position+Vector3.new(0,5,0), head.Position)
+            end
+        end
+    end)
+end
+
+local function faStartAutoClick()
+    addRenderer("FA_Click", function()
+        if not FULL_AUTO_ENABLED then removeRenderer("FA_Click"); return end
+        if faClickPaused or faIsRetreating or MainFrame.Visible then return end
+        if not faInRange() then return end
+        local now = tick()
+        if now - faLastClickTime >= FA_CLICK_INT then
+            faLastClickTime = now
+            pcall(mouse1click)
+        end
+    end)
+end
+
+local function faRetreat(tRoot)
+    if faRetreatLock then return end
+    faRetreatLock=true; faIsRetreating=true; faClickPaused=true
+    local char = LocalPlayer.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if not root or not tRoot then
+        faIsRetreating=false; faClickPaused=false; faRetreatLock=false; return
+    end
+    Camera.CameraType = Enum.CameraType.Custom
+    root.CFrame = CFrame.new(tRoot.Position + Vector3.new(0,10000,0))
+    task.wait(0.2); faPressR(); task.wait(2)
+    faClickPaused=false; faIsRetreating=false
+    faLastRetreat=tick(); faIsAbove=false; faRetreatLock=false
+    local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("Humanoid")
+    if hum then faLastHP = hum.Health end
+end
+
+local function faStartAll()
+    faStartGravityLock(); faStartSpin(); faStartCamLock(); faStartAutoClick()
+end
+
+local function faStopAll()
+    removeRenderer("FA_Spin"); removeRenderer("FA_Cam")
+    removeRenderer("FA_Click"); faStopGravityLock()
+    Camera.CameraType = Enum.CameraType.Custom
+    faLoopActive = false
+end
+
+local function faMainLoop()
+    faLoopActive = true
+    while FULL_AUTO_ENABLED do
+        task.wait(0.1)
+        if not FULL_AUTO_ENABLED then break end
+        if not (faTarget and faTarget.Character) then
+            faTarget = faFindTarget()
+            if not faTarget then task.wait(0.5); continue end
+            local th = faTarget.Character:FindFirstChild("Humanoid")
+            if th then faLastHP = th.Health end
+        end
+        local char = LocalPlayer.Character
+        local hum  = char and char:FindFirstChild("Humanoid")
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        if not (char and hum and root) then task.wait(0.5); continue end
+        local tChar = faTarget.Character
+        local tRoot = tChar and tChar:FindFirstChild("HumanoidRootPart")
+        local tHum  = tChar and tChar:FindFirstChild("Humanoid")
+        if not tRoot or not tHum then faTarget=nil; task.wait(0.5); continue end
+        local curHP = hum.Health
+        local now   = tick()
+        if not faRetreatLock then
+            if curHP < faLastHP and faLastHP > 0 then
+                faRetreat(tRoot)
+            elseif not faIsRetreating and now - faLastRetreat >= FA_RETREAT_INT then
+                faRetreat(tRoot)
+            elseif not faIsAbove and not faIsRetreating then
+                root.CFrame = CFrame.new(tRoot.Position + Vector3.new(0,10000,0))
+                task.wait(math.random(10,20)/10); faIsAbove=true
+            elseif not faIsRetreating then
+                root.CFrame = CFrame.new(tRoot.Position + Vector3.new(0,15,0))
+                if faIsFirstTeleport then task.wait(2); faIsFirstTeleport=false end
+                faLastHP = curHP
+            end
+        end
+    end
+    faLoopActive = false
+end
+
+LocalPlayer.CharacterAdded:Connect(function(char)
+    if FULL_AUTO_ENABLED then
+        task.wait(1)
+        local hum = char:WaitForChild("Humanoid", 10)
+        faLastHP=hum and hum.Health or 100; faIsAbove=false
+        faIsFirstTeleport=true; faTarget=nil
+        faClickPaused=false; faIsRetreating=false
+        faRetreatLock=false; faLastRetreat=tick()
+        faStartAll()
+        if not faLoopActive then task.spawn(faMainLoop) end
+    end
+end)
+
+-- ---------- Auto Aim ----------
+local function getClosestOnScreen()
+    local best, bestD = nil, math.huge
+    for _, p in next, Players:GetPlayers() do
+        if p ~= LocalPlayer and isEnemy(p) and p.Character then
+            local head = p.Character:FindFirstChild("Head")
+            local hum  = p.Character:FindFirstChild("Humanoid")
+            if head and hum and hum.Health > 0 then
+                local _, on = Camera:WorldToScreenPoint(head.Position)
+                if on and LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart") then
+                    local d = (LocalPlayer.Character.HumanoidRootPart.Position - head.Position).Magnitude
+                    if d < bestD then bestD=d; best=p end
+                end
+            end
+        end
+    end
+    return best
+end
+
+addRenderer("AimLock", function()
+    if not (isAimLockHeld and AIM_LOCK_ENABLED) then return end
+    local t = getClosestOnScreen()
+    if t and t.Character and t.Character:FindFirstChild("Head") then
+        local pos = Camera:WorldToScreenPoint(t.Character.Head.Position)
+        pcall(mousemoverel, math.floor(pos.X-Mouse.X+0.5), math.floor(pos.Y-Mouse.Y+0.5))
+    end
+end)
+
+addRenderer("AutoAim", function()
+    if not AUTO_AIM_ENABLED or MainFrame.Visible then return end
+    local found = false
+    if AUTO_AIM_MODE == "Silent" then
+        -- SilentAim은 Raycast 후킹으로 처리되므로 타겟 존재 여부만 확인
+        for _, p in next, Players:GetPlayers() do
+            if p ~= LocalPlayer and isEnemy(p) and p.Character then
+                local head = p.Character:FindFirstChild("Head")
+                local hum  = p.Character:FindFirstChild("Humanoid")
+                if head and hum and hum.Health > 0 then
+                    local sp, on = Camera:WorldToScreenPoint(head.Position)
+                    if on then found=true; break end
+                end
+            end
+        end
+    elseif AUTO_AIM_MODE == "Aim" then
+        local tgt = Mouse.Target
+        if tgt and tgt.Parent then
+            local p = Players:GetPlayerFromCharacter(tgt.Parent) or Players:GetPlayerFromCharacter(tgt.Parent.Parent)
+            if p and p ~= LocalPlayer and isEnemy(p) and p.Character then
+                local hum = p.Character:FindFirstChild("Humanoid")
+                found = hum and hum.Health > 0
+            end
+        end
+    end
+    if found then
+        local now = tick()
+        if now - lastClickTime >= CLICK_INTERVAL then
+            lastClickTime = now
+            pcall(function()
+                VirtualInputManager:SendMouseButtonEvent(Mouse.X, Mouse.Y, 0, true,  game, 0)
+                task.wait(0.01)
+                VirtualInputManager:SendMouseButtonEvent(Mouse.X, Mouse.Y, 0, false, game, 0)
+            end)
+        end
+    end
+end)
+
+-- ---------- ESP ----------
+local function updateESPStates()
+    for _, p in next, Players:GetPlayers() do
+        local r = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
+        if r then
+            local eg = r:FindFirstChild("ESP_Gui");    if eg then eg.Enabled = ESP_ENABLED and isEnemy(p) end
+            local hg = r:FindFirstChild("HealthESP");  if hg then hg.Enabled = HP_BAR_ENABLED and isEnemy(p) end
+        end
+    end
+end
+
+local function createESP(player)
+    if player == LocalPlayer then return end
+    local function buildESP(char)
+        local root = char:FindFirstChild("HumanoidRootPart")
+        local hum  = char:FindFirstChild("Humanoid")
+        if not root or not hum then return end
+
+        -- 중복 방지
+        if root:FindFirstChild("ESP_Gui") then return end
+
+        local bg = Instance.new("BillboardGui", root)
+        bg.Name="ESP_Gui"; bg.Size=UDim2.new(4,0,5.5,0)
+        bg.AlwaysOnTop=true; bg.Enabled = ESP_ENABLED and isEnemy(player)
+        local ct = Instance.new("Frame",bg); ct.Size=UDim2.new(1,0,1,0); ct.BackgroundTransparency=1
+
+        local function mkLine(s, p)
+            local ol = Instance.new("Frame",ct)
+            ol.BackgroundColor3=Color3.new(0,0,0); ol.BorderSizePixel=0
+            ol.Size=UDim2.new(s.X.Scale,s.X.Offset+2,s.Y.Scale,s.Y.Offset+2)
+            ol.Position=UDim2.new(p.X.Scale,p.X.Offset-1,p.Y.Scale,p.Y.Offset-1); ol.ZIndex=1
+            local ln = Instance.new("Frame",ct)
+            ln.BackgroundColor3=Color3.new(1,1,1); ln.BorderSizePixel=0
+            ln.Size=s; ln.Position=p; ln.ZIndex=2
+        end
+        mkLine(UDim2.new(1,0,0,1), UDim2.new(0,0,0,0))
+        mkLine(UDim2.new(1,0,0,1), UDim2.new(0,0,1,-1))
+        mkLine(UDim2.new(0,1,1,0), UDim2.new(0,0,0,0))
+        mkLine(UDim2.new(0,1,1,0), UDim2.new(1,-1,0,0))
+
+        local hg = Instance.new("BillboardGui", root)
+        hg.Name="HealthESP"; hg.Size=UDim2.new(1,0,5.5,0)
+        hg.StudsOffset=Vector3.new(3,0,0); hg.AlwaysOnTop=true
+        hg.Enabled = HP_BAR_ENABLED and isEnemy(player)
+        local bar = Instance.new("Frame",hg)
+        bar.Size=UDim2.new(0.2,0,1,0); bar.BackgroundColor3=Color3.fromRGB(50,50,50); bar.BorderSizePixel=0
+        local fill = Instance.new("Frame",bar)
+        fill.Size=UDim2.new(1,0,1,0); fill.Position=UDim2.new(0,0,1,0)
+        fill.AnchorPoint=Vector2.new(0,1); fill.BackgroundColor3=Color3.fromRGB(0,255,0); fill.BorderSizePixel=0
+        local txt = Instance.new("TextLabel",bar)
+        txt.Size=UDim2.new(3,0,0.2,0); txt.Position=UDim2.new(1.2,0,0,0)
+        txt.BackgroundTransparency=1; txt.TextColor3=Color3.new(1,1,1)
+        txt.TextScaled=true; txt.Font=Enum.Font.SourceSansBold
+
+        local function updateHP()
+            local pct = math.clamp(hum.Health/hum.MaxHealth, 0, 1)
+            fill.Size = UDim2.new(1,0,pct,0)
+            fill.BackgroundColor3 = Color3.fromHSV(pct*0.3, 1, 1)
+            txt.Text = math.floor(hum.Health).."/"..math.floor(hum.MaxHealth)
+        end
+        hum.HealthChanged:Connect(updateHP); updateHP()
+    end
+
+    player.CharacterAdded:Connect(function(char)
+        task.wait(0.3)  -- 캐릭터 안정화
+        buildESP(char)
+    end)
+    if player.Character then
+        task.wait(0.1)
+        buildESP(player.Character)
+    end
+end
+
+-- ---------- Player Tracking ----------
+local function setupTracking(p)
+    if p == LocalPlayer then return end
+    p.CharacterAdded:Connect(function(char)
+        local hum = char:WaitForChild("Humanoid", 10)
+        if not hum then return end
+        local lastH = hum.Health
+        hum.HealthChanged:Connect(function(h)
+            if not (NOTIFICATION_ENABLED and isEnemy(p)) then return end
+            local d = h - lastH
+            if d < 0 then createNotification(("Hit %s -%d"):format(p.Name, math.floor(-d)))
+            elseif d > 0 then createNotification(("Healing %s +%d"):format(p.Name, math.floor(d))) end
+            lastH = h
+        end)
+        hum.Died:Connect(function()
+            if NOTIFICATION_ENABLED and isEnemy(p) then createNotification("Killed "..p.Name) end
+        end)
+    end)
+end
+
+-- ---------- Auto Match ----------
+local function attemptJoinMatch()
+    if not AUTO_MATCH_ENABLED then return end
+    pcall(function()
+        ReplicatedStorage:WaitForChild("Remotes",5)
+            :WaitForChild("Matchmaking",5)
+            :WaitForChild("JoinQueue",5)
+            :InvokeServer(AUTO_MATCH_MODE)
+    end)
+end
+
+-- ============================================
+-- 11. UI 컴포넌트 (Toggle / Button)
+-- ============================================
+local UIHandlers = {}
+
+local function CreateToggle(name, parent, callback, configType, defaultVal)
+    local cont = Instance.new("Frame",parent)
+    cont.Size=UDim2.new(1,0,0,24); cont.BackgroundTransparency=1
+
+    local box = Instance.new("TextButton",cont)
+    box.Size=UDim2.new(0,14,0,14); box.Position=UDim2.new(0,5,0.5,-7)
+    box.BackgroundColor3=Color3.fromRGB(0,0,0); box.Text=""; box.BorderSizePixel=0
+    local bs = Instance.new("UIStroke",box); bs.Color=Color3.fromRGB(255,255,255)
+    bs.Thickness=1; bs.ApplyStrokeMode=Enum.ApplyStrokeMode.Border
+
+    local ci = Instance.new("Frame",box); ci.Name="CheckInner"
+    ci.Size=UDim2.new(1,-4,1,-4); ci.Position=UDim2.new(0,2,0,2)
+    ci.BackgroundColor3=Color3.fromRGB(255,255,255); ci.BorderSizePixel=0
+    ci.Visible=(defaultVal==true)
+    table.insert(ToggleCheckInners, ci)
+
+    local lbl = Instance.new("TextButton",cont)
+    lbl.Size=UDim2.new(1,-100,1,0); lbl.Position=UDim2.new(0,30,0,0)
+    lbl.BackgroundTransparency=1; lbl.Text=name; lbl.Font=Enum.Font.Code
+    lbl.TextColor3=Color3.fromRGB(255,255,255); lbl.TextSize=13
+    lbl.TextXAlignment=Enum.TextXAlignment.Left
+
+    local enabled = defaultVal or false
+    local function setEnabled(v)
+        enabled=v; ci.Visible=v
+        if callback then callback(v) end
+        saveConfig()
+    end
+    box.MouseButton1Click:Connect(function() setEnabled(not enabled) end)
+    lbl.MouseButton1Click:Connect(function() setEnabled(not enabled) end)
+
+    if configType then
+        local cb2 = Instance.new("TextButton",cont)
+        cb2.Size=UDim2.new(0,60,0,18); cb2.Position=UDim2.new(1,-65,0.5,-9)
+        cb2.BackgroundColor3=Color3.fromRGB(15,15,15); cb2.Font=Enum.Font.Code
+        cb2.TextColor3=Color3.fromRGB(255,255,255); cb2.TextSize=11; cb2.BorderSizePixel=0
+        local cs2=Instance.new("UIStroke",cb2); cs2.Color=Color3.fromRGB(255,255,255)
+        cs2.Thickness=1; cs2.ApplyStrokeMode=Enum.ApplyStrokeMode.Border
+
+        if configType == "Keybind" then
+            cb2.Text="["..formatKeyName(AIM_LOCK_KEY).."]"
+            cb2.MouseButton1Click:Connect(function()
+                cb2.Text="..."
+                local c2; c2=UserInputService.InputBegan:Connect(function(i)
+                    local nb = i.UserInputType==Enum.UserInputType.Keyboard and i.KeyCode or i.UserInputType
+                    if nb ~= Enum.UserInputType.MouseMovement then
+                        AIM_LOCK_KEY=nb; cb2.Text="["..formatKeyName(nb).."]"
+                        UpdateKeybindInfo(); saveConfig(); c2:Disconnect()
+                    end
+                end)
+            end)
+        elseif configType == "RageBotKeybind" then
+            cb2.Text="["..formatKeyName(RAGE_BOT_KEY).."]"
+            cb2.MouseButton1Click:Connect(function()
+                cb2.Text="..."
+                local c2; c2=UserInputService.InputBegan:Connect(function(i)
+                    if i.UserInputType==Enum.UserInputType.Keyboard then
+                        RAGE_BOT_KEY=i.KeyCode; cb2.Text="["..formatKeyName(i.KeyCode).."]"
+                        UpdateKeybindInfo(); saveConfig(); c2:Disconnect()
+                    end
+                end)
+            end)
+        elseif configType == "AimMode" then
+            cb2.Text=AUTO_AIM_MODE
+            cb2.MouseButton1Click:Connect(function()
+                AUTO_AIM_MODE=(AUTO_AIM_MODE=="Silent") and "Aim" or "Silent"
+                cb2.Text=AUTO_AIM_MODE
+                if AUTO_AIM_ENABLED then
+                    if AUTO_AIM_MODE=="Silent" then
+                        UIHandlers.SilentAim(true); UIHandlers.AimLock(false)
+                    else
+                        UIHandlers.SilentAim(false); UIHandlers.AimLock(true)
+                    end
+                end
+                saveConfig()
+            end)
+        elseif configType == "MatchMode" then
+            local modes={"1v1","2v2","3v3","4v4","5v5"}
+            cb2.Text=AUTO_MATCH_MODE
+            cb2.MouseButton1Click:Connect(function()
+                local ci2=1
+                for i,m in ipairs(modes) do if m==AUTO_MATCH_MODE then ci2=i; break end end
+                AUTO_MATCH_MODE=modes[(ci2%#modes)+1]; cb2.Text=AUTO_MATCH_MODE; saveConfig()
+            end)
+        end
+    end
+    return setEnabled
+end
+
+local function CreateButton(name, parent, callback)
+    local btn=Instance.new("TextButton",parent)
+    btn.Size=UDim2.new(0,140,0,26); btn.BackgroundColor3=Color3.fromRGB(15,15,15)
+    btn.Text=name; btn.Font=Enum.Font.Code; btn.TextColor3=Color3.fromRGB(255,255,255)
+    btn.TextSize=13; btn.BorderSizePixel=0
+    local s=Instance.new("UIStroke",btn); s.Color=Color3.fromRGB(255,255,255)
+    s.Thickness=1; s.ApplyStrokeMode=Enum.ApplyStrokeMode.Border
+    btn.MouseButton1Click:Connect(callback)
+end
+
+-- ============================================
+-- 12. Toggle 등록
+-- ============================================
+UIHandlers.SilentAim = CreateToggle("enabled (silent aim)", AimPage, function(v)
+    SILENT_AIM_ENABLED = v
+end, nil, SILENT_AIM_ENABLED)
+
+UIHandlers.AimLock = CreateToggle("Aim Lock", AimPage, function(v)
+    AIM_LOCK_ENABLED = v; UpdateKeybindInfo()
+    if KbFrame.Visible and not MainFrame.Visible then
+        HideKeybindInfo(); task.wait(0.3); ShowKeybindInfo()
+    end
+end, "Keybind", AIM_LOCK_ENABLED)
+
+UIHandlers.AutoAim = CreateToggle("Auto Aim", AimPage, function(v)
+    AUTO_AIM_ENABLED = v
+    if v then
+        if AUTO_AIM_MODE=="Silent" then UIHandlers.SilentAim(true); UIHandlers.AimLock(false)
+        else UIHandlers.SilentAim(false); UIHandlers.AimLock(true) end
+    end
+end, "AimMode", AUTO_AIM_ENABLED)
+
+UIHandlers.AutoMatch = CreateToggle("Auto Match", AimPage, function(v)
+    AUTO_MATCH_ENABLED=v; if v then attemptJoinMatch() end
+end, "MatchMode", AUTO_MATCH_ENABLED)
+
+UIHandlers.FullAuto = CreateToggle("full Auto", AimPage, function(v)
+    FULL_AUTO_ENABLED=v
+    if v then
+        local char=LocalPlayer.Character; local hum=char and char:FindFirstChild("Humanoid")
+        faLastHP=hum and hum.Health or 100; faIsFirstTeleport=true
+        faTarget=nil; faClickPaused=false; faIsRetreating=false
+        faRetreatLock=false; faLastRetreat=tick()
+        faStartAll()
+        if not faLoopActive then task.spawn(faMainLoop) end
+        createNotification("Full Auto Started")
+    else
+        faStopAll(); createNotification("Full Auto Stopped")
+    end
+end, nil, FULL_AUTO_ENABLED)
+
+UIHandlers.NoCoolTime = CreateToggle("No Cool Time (All)", AimPage, function(v)
+    NO_COOL_TIME_ENABLED=v
+    if v then
+        removeCooldowns()
+        task.spawn(function()
+            while NO_COOL_TIME_ENABLED do task.wait(10); if NO_COOL_TIME_ENABLED then removeCooldowns() end end
+        end)
+        createNotification("No Cool Time Enabled")
+    else
+        weaponDataCache=nil; createNotification("No Cool Time Disabled")
+    end
+end, nil, NO_COOL_TIME_ENABLED)
+
+UIHandlers.RageBot = CreateToggle("Rage bot", AimPage, function(v)
+    RAGE_BOT_ENABLED=v; UpdateKeybindInfo()
+    if KbFrame.Visible and not MainFrame.Visible then
+        HideKeybindInfo(); task.wait(0.3); ShowKeybindInfo()
+    end
+    if v then
+        rbGetChar(); createNotification("Rage Bot Ready! Press ["..formatKeyName(RAGE_BOT_KEY).."]")
+    else
+        rbEnabled=false
+        if rbConn then rbConn:Disconnect(); rbConn=nil end
+        if rbHrp then pcall(function() rbHrp.Velocity=Vector3.new(0,0,0) end) end
+        createNotification("Rage Bot Disabled")
+    end
+end, "RageBotKeybind", RAGE_BOT_ENABLED)
+
+CreateToggle("No spread,recoil", AimPage, function(v)
+    NO_RECOIL_ENABLED=v
+    if v then enableNoRecoil() else disableNoRecoil() end
+end, nil, NO_RECOIL_ENABLED)
+
+CreateToggle("enabled (esp)", VisualPage, function(v) ESP_ENABLED=v; updateESPStates() end, nil, ESP_ENABLED)
+CreateToggle("HP bar", VisualPage, function(v) HP_BAR_ENABLED=v; updateESPStates() end, nil, HP_BAR_ENABLED)
+CreateToggle("Notification", VisualPage, function(v) NOTIFICATION_ENABLED=v end, nil, NOTIFICATION_ENABLED)
+CreateToggle("third person", VisualPage, function(v)
+    THIRD_PERSON_ENABLED=v
+    if v then enableThirdPerson() else disableThirdPerson() end
+end, nil, THIRD_PERSON_ENABLED)
+
+CreateToggle("Load skin changer", VisualPage, function(v)
+    SKIN_CHANGER_ENABLED=v
+    if v then
+        task.spawn(function()
+            local ok,err=pcall(function()
+                loadstring(game:HttpGet("https://raw.githubusercontent.com/kgycoder/Rivals-Skin-changer/refs/heads/main/Rivals-Skin%20changer",true))()
+            end)
+            createNotification(ok and "Skin Changer Loaded" or "Skin Changer Failed")
+            if not ok then warn(err) end
+        end)
+    else createNotification("Skin Changer Disabled") end
+end, nil, SKIN_CHANGER_ENABLED)
+
+CreateButton("mesh wrapping", VisualPage, function()
+    local VM = workspace:FindFirstChild("ViewModels")
+    local FP = VM and VM:FindFirstChild("FirstPerson")
+    if not FP then return end
+    for _, o in ipairs(FP:GetDescendants()) do
+        if o:IsA("MeshPart") then
+            o.Material=Enum.Material.ForceField; o.Color=Color3.new(0,0,0)
+            for _, face in ipairs({Enum.NormalId.Top,Enum.NormalId.Bottom,Enum.NormalId.Left,Enum.NormalId.Right,Enum.NormalId.Front,Enum.NormalId.Back}) do
+                local t=o:FindFirstChild("FT_"..face.Name) or Instance.new("Texture",o)
+                t.Name="FT_"..face.Name; t.Texture="rbxassetid://135989547473439"
+                t.Face=face; t.Color3=Color3.new(0,0,0); t.StudsPerTileU=0.1; t.StudsPerTileV=0.1
+            end
+        end
+    end
+end)
+
+-- ============================================
+-- 13. Tab / Drag / Toggle UI
+-- ============================================
+local function ShowTab(t)
+    if t=="Aim" then
+        AimPage.Visible=true; VisualPage.Visible=false
+        AimTab.TextColor3=Color3.fromRGB(255,255,255); VisualTab.TextColor3=Color3.fromRGB(130,130,130)
+    else
+        AimPage.Visible=false; VisualPage.Visible=true
+        AimTab.TextColor3=Color3.fromRGB(130,130,130); VisualTab.TextColor3=Color3.fromRGB(255,255,255)
+    end
+end
+
+AimTab.MouseButton1Click:Connect(function() ShowTab("Aim") end)
+VisualTab.MouseButton1Click:Connect(function() ShowTab("Visual") end)
+
+local dragging, dragStart, startPos
+MainFrame.InputBegan:Connect(function(i)
+    if i.UserInputType==Enum.UserInputType.MouseButton1 and LOADING_COMPLETE and not HUB_ANIMATION_PLAYING then
+        dragging=true; dragStart=i.Position; startPos=MainFrame.Position
+    end
+end)
+UserInputService.InputChanged:Connect(function(i)
+    if dragging and i.UserInputType==Enum.UserInputType.MouseMovement then
+        local d=i.Position-dragStart
+        MainFrame.Position=UDim2.new(startPos.X.Scale,startPos.X.Offset+d.X,startPos.Y.Scale,startPos.Y.Offset+d.Y)
+    end
+end)
+UserInputService.InputEnded:Connect(function(i)
+    if i.UserInputType==Enum.UserInputType.MouseButton1 then dragging=false end
+end)
+
+local function ToggleUI()
+    if HUB_ANIMATION_PLAYING or not LOADING_COMPLETE then return end
+    if MainFrame.Visible then AnimateHubClose() else AnimateHubOpen() end
+end
+CloseBtn.MouseButton1Click:Connect(ToggleUI)
+UserInputService.InputBegan:Connect(function(i, gpe)
+    if gpe then return end
+    if i.KeyCode == Enum.KeyCode.K and LOADING_COMPLETE then ToggleUI() end
+    if AIM_LOCK_ENABLED and (i.KeyCode==AIM_LOCK_KEY or i.UserInputType==AIM_LOCK_KEY) then
+        isAimLockHeld=true
+    end
+    if RAGE_BOT_ENABLED and i.KeyCode==RAGE_BOT_KEY then
+        rbEnabled=not rbEnabled
+        if rbEnabled then
+            rbGetChar()
+            if rbConn then rbConn:Disconnect() end
+            rbConn=RunService.Heartbeat:Connect(rbLoop)
+            createNotification("Rage Bot Activated!")
+        else
+            if rbConn then rbConn:Disconnect(); rbConn=nil end
+            if rbHrp then pcall(function() rbHrp.Velocity=Vector3.new(0,0,0) end) end
+            createNotification("Rage Bot Deactivated!")
+        end
+    end
+end)
+UserInputService.InputEnded:Connect(function(i)
+    if i.KeyCode==AIM_LOCK_KEY or i.UserInputType==AIM_LOCK_KEY then isAimLockHeld=false end
+end)
+
+-- ============================================
+-- 14. 메인 초기화 시퀀스 (완전 순차, 블로킹 없음)
+--     모든 모듈 후킹/검색이 이 함수 안에서만 실행됨
+-- ============================================
+local function InitSequence()
+    ShowLoadingFrame(); task.wait(0.3)
+    SetProgress(5,  "Hooking Silent Aim...")
+
+    -- [1] Silent Aim 메타테이블 후킹 (순차, 단 1회)
+    hookSilentAim()
+    task.wait(0.05)
+    SetProgress(15, "Loading weapon modules...")
+
+    -- [2] No Recoil 모듈 로드 (순차, 단 1회, WaitForChild 대신 FindFirstChild 사용)
+    --     WaitForChild는 최대 대기로 프레임 스파이크 발생 → FindFirstChild로 교체
+    loadNoRecoilModules()
+    task.wait(0.05)
+    SetProgress(25, "Loading cooldown modules...")
+
+    -- [3] No Cool Time 모듈 로드 (순차, weaponDataCache 채우기)
+    if NO_COOL_TIME_ENABLED then
+        removeCooldowns()
+        task.spawn(function()
+            while NO_COOL_TIME_ENABLED do task.wait(10); removeCooldowns() end
+        end)
+    end
+    task.wait(0.05)
+    SetProgress(35, "Setting up ESP...")
+
+    -- [4] ESP 설정 (플레이어 순차 처리, 3명마다 1프레임 양보)
+    local allP = Players:GetPlayers()
+    for i, p in ipairs(allP) do
+        pcall(createESP, p)
+        pcall(setupTracking, p)
+        if i % 3 == 0 then task.wait() end
+    end
+    Players.PlayerAdded:Connect(function(p)
+        task.spawn(createESP,    p)
+        task.spawn(setupTracking, p)
+    end)
+    task.wait(0.05)
+    SetProgress(55, "Applying feature states...")
+
+    -- [5] 저장된 상태로 기능 복원 (순차)
+    if NO_RECOIL_ENABLED     then pcall(enableNoRecoil)    end;  task.wait(0.02)
+    if THIRD_PERSON_ENABLED  then pcall(enableThirdPerson) end;  task.wait(0.02)
+    if RAGE_BOT_ENABLED      then pcall(rbGetChar)         end;  task.wait(0.02)
+    if AUTO_MATCH_ENABLED    then task.spawn(function()
+        while task.wait(1) do if AUTO_MATCH_ENABLED then attemptJoinMatch() end end
+    end) end
+    task.wait(0.05)
+    SetProgress(70, "Loading external scripts...")
+
+    -- [6] 스킨 체인저 (네트워크 요청 → task.spawn으로 비동기, 로딩 진행 블로킹 방지)
+    if SKIN_CHANGER_ENABLED then
+        task.spawn(function()
+            pcall(function()
+                loadstring(game:HttpGet("https://raw.githubusercontent.com/kgycoder/Rivals-Skin-changer/refs/heads/main/Rivals-Skin%20changer",true))()
+            end)
+        end)
+        task.wait(0.1)
+    end
+    SetProgress(82, "Starting auto features...")
+
+    -- [7] Full Auto (순차)
+    if FULL_AUTO_ENABLED then
+        local char=LocalPlayer.Character; local hum=char and char:FindFirstChild("Humanoid")
+        faLastHP=hum and hum.Health or 100; faIsFirstTeleport=true; faLastRetreat=tick()
+        faStartAll()
+        if not faLoopActive then task.spawn(faMainLoop) end
+        task.wait(0.05)
+    end
+    SetProgress(92, "Finalizing...")
+
+    -- [8] ESP 상태 동기화 및 탭 초기화
+    updateESPStates()
+    ShowTab("Aim")
+    task.wait(0.05)
+    SetProgress(100, "All systems loaded!")
+    task.wait(0.2)
+
+    HideLoadingFrame(function()
+        task.wait(0.4)
+        ShowKeybindInfo()
+    end)
+end
+
+-- ============================================
+-- 15. 엔트리 포인트
+-- ============================================
+task.spawn(InitSequence)
